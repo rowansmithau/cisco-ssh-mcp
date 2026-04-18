@@ -78,6 +78,10 @@ class CiscoSSHMCPServer {
                 type: 'string',
                 description: 'Passphrase for private key',
               },
+              hostFingerprint: {
+                type: 'string',
+                description: 'Expected host public key SHA256 fingerprint (e.g. "SHA256:AbCd..." or hex). When set, the connection is rejected on mismatch. Strongly recommended because legacy algorithms (ssh-rsa, dh-group1-sha1, 3des-cbc) are negotiated for old IOS compatibility.',
+              },
               connectionId: {
                 type: 'string',
                 description: 'Unique identifier for this connection (default: host)',
@@ -252,13 +256,14 @@ class CiscoSSHMCPServer {
       password: args.password,
       privateKey: args.privateKey,
       passphrase: args.passphrase,
+      hostFingerprint: args.hostFingerprint,
     });
 
     return {
       content: [
         {
           type: 'text',
-          text: `Successfully connected to ${args.host} (${connectionId})\\nDevice info: ${result}`,
+          text: `Successfully connected to ${args.host} (${connectionId})\nDevice info: ${result}`,
         },
       ],
     };
@@ -289,7 +294,7 @@ class CiscoSSHMCPServer {
       content: [
         {
           type: 'text',
-          text: `Command: ${args.command}\\n\\nOutput:\\n${result}`,
+          text: `Command: ${args.command}\n\nOutput:\n${result}`,
         },
       ],
     };
@@ -306,7 +311,7 @@ class CiscoSSHMCPServer {
       content: [
         {
           type: 'text',
-          text: `Configuration commands executed:\\n${result}`,
+          text: `Configuration commands executed:\n${result}`,
         },
       ],
     };
@@ -323,7 +328,7 @@ class CiscoSSHMCPServer {
       content: [
         {
           type: 'text',
-          text: `Show command: ${args.command}\\n\\nOutput:\\n${result}`,
+          text: `Show command: ${args.command}\n\nOutput:\n${result}`,
         },
       ],
     };
@@ -336,7 +341,7 @@ class CiscoSSHMCPServer {
       content: [
         {
           type: 'text',
-          text: `Active connections:\\n${JSON.stringify(connections, null, 2)}`,
+          text: `Active connections:\n${JSON.stringify(connections, null, 2)}`,
         },
       ],
     };
@@ -353,7 +358,7 @@ class CiscoSSHMCPServer {
       content: [
         {
           type: 'text',
-          text: `Sent: ${args.text}\\n\\nResponse:\\n${result}`,
+          text: `Sent: ${args.text}\n\nResponse:\n${result}`,
         },
       ],
     };
