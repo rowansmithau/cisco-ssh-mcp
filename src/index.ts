@@ -82,6 +82,15 @@ class CiscoSSHMCPServer {
                 type: 'string',
                 description: 'Expected host public key SHA256 fingerprint (e.g. "SHA256:AbCd..." or hex). When set, the connection is rejected on mismatch. Strongly recommended because legacy algorithms (ssh-rsa, dh-group1-sha1, 3des-cbc) are negotiated for old IOS compatibility.',
               },
+              enableSecret: {
+                type: 'string',
+                description: 'Enable secret. If the prompt is user EXEC (`>`) after login, the server will run `enable` and respond to the password challenge with this secret.',
+              },
+              autoConfirm: {
+                type: 'boolean',
+                description: 'Auto-answer y/yes for IOS confirmation prompts (`[confirm]`, `[yes/no]:`, etc.). Default false; when false such prompts surface as a structured error so the caller can decide.',
+                default: false,
+              },
               connectionId: {
                 type: 'string',
                 description: 'Unique identifier for this connection (default: host)',
@@ -257,6 +266,8 @@ class CiscoSSHMCPServer {
       privateKey: args.privateKey,
       passphrase: args.passphrase,
       hostFingerprint: args.hostFingerprint,
+      enableSecret: args.enableSecret,
+      autoConfirm: args.autoConfirm,
     });
 
     return {
@@ -368,6 +379,24 @@ class CiscoSSHMCPServer {
     const transport = new StdioServerTransport();
     await this.server.connect(transport);
     console.error('Cisco SSH MCP server running on stdio');
+
+    // Clean up SSH sessions on shutdown so IOS sees a proper SSH `exit`
+    // instead of leaving stale VTYs allocated until exec-timeout fires.
+    let shuttingDown = false;
+    const shutdown = async (signal: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.error(`Received ${signal}, disconnecting all SSH sessions...`);
+      try {
+        await this.sshManager.disconnectAll();
+      } catch (err) {
+        console.error('Error during shutdown:', err);
+      } finally {
+        process.exit(0);
+      }
+    };
+    process.on('SIGINT', () => { void shutdown('SIGINT'); });
+    process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
   }
 }
 

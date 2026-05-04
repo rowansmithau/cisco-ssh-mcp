@@ -19,6 +19,10 @@ interface SSHConnection {
   // Expected host key SHA256 fingerprint ("SHA256:base64..." or hex). If set,
   // the connection is rejected when the server key doesn't match.
   hostFingerprint?: string;
+  // Auto-confirm IOS [confirm] / [yes/no] prompts.
+  autoConfirm: boolean;
+  // Wall-clock connect time (for diagnostics).
+  connectedAt: Date;
 }
 
 interface ConnectionInfo {
@@ -28,6 +32,8 @@ interface ConnectionInfo {
   username: string;
   connected: boolean;
   lastActivity: string;
+  connectedAt: string;
+  isDefault: boolean;
 }
 
 export interface ConnectOptions extends ConnectConfig {
@@ -38,6 +44,34 @@ export interface ConnectOptions extends ConnectConfig {
    * When set, the connection fails if the server's key doesn't match.
    */
   hostFingerprint?: string;
+  /**
+   * Optional enable secret. After the shell is ready, if the prompt ends
+   * in `>` (user EXEC), the manager will send `enable`, respond to the
+   * `Password:` challenge with this secret, and re-capture the prompt.
+   */
+  enableSecret?: string;
+  /**
+   * Auto-answer y/yes for IOS confirmation prompts (`[confirm]`,
+   * `[yes/no]:`, etc.). Defaults to false; when false such prompts are
+   * surfaced as a thrown error so the caller can decide.
+   */
+  autoConfirm?: boolean;
+}
+
+// Typed error so callers (and getConnection) can distinguish a dropped
+// SSH session from "you never connected".
+export class ConnectionLostError extends Error {
+  constructor(public connectionId: string, public host?: string) {
+    super(`Connection ${connectionId}${host ? ` (${host})` : ''} is no longer connected`);
+    this.name = 'ConnectionLostError';
+  }
+}
+
+export class ConfirmationRequiredError extends Error {
+  constructor(public connectionId: string, public prompt: string, public partialOutput: string) {
+    super(`Device is waiting on a confirmation prompt: ${prompt.trim()}`);
+    this.name = 'ConfirmationRequiredError';
+  }
 }
 
 // Strip ANSI escape sequences that some devices emit.
@@ -47,9 +81,41 @@ const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 // connect, some commands (interactive diagnostics) can still emit it.
 const MORE_RE = /--More--/;
 
+// IOS confirmation prompts that don't end in `#`/`>` and would otherwise
+// hang waiting for the regular prompt regex to match.
+const CONFIRM_RE = /(?:\[confirm\]|\[yes\/no\]:|\[y\/n\]:|\? \[yes\]:|\? \[no\]:|Are you sure\? \[Y\/N\]:|Continue\? \[yes\/no\]:|Destination filename \[[^\]]+\]\?)\s*$/i;
+
+// `write memory` async completion markers.
+const SAVE_DONE_RE = /\[OK\]|\[FAIL\]/i;
+
 // Regex escaping helper.
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Fold ASCII control characters that IOS's command-line editor emits when
+// it redraws long lines: destructive backspace (\b / \x08) and bare CRs.
+// This is run on output before prompt matching so the captured prompt
+// isn't surrounded by editor noise.
+export function foldControlChars(s: string): string {
+  // Strip ANSI escapes first.
+  let out = s.replace(ANSI_RE, '');
+  // Normalise CRLF.
+  out = out.replace(/\r\n/g, '\n');
+  // Apply destructive backspace: each \b deletes the preceding char if any.
+  // Loop until stable to handle runs like `xxx\b\b\b`.
+  // Cap iterations to avoid pathological inputs.
+  for (let i = 0; i < 64; i++) {
+    const next = out.replace(/[^\b\n]\x08/g, '');
+    if (next === out) break;
+    out = next;
+  }
+  // Drop leading backspaces that have nothing to delete.
+  out = out.replace(/\x08+/g, '');
+  // Bare CR (not followed by LF, after CRLF normalisation) means "carriage
+  // return to start of line and overwrite". For our purposes treat as \n.
+  out = out.replace(/\r/g, '\n');
+  return out;
 }
 
 // Compute OpenSSH-style SHA256 fingerprint from a raw key buffer.
@@ -77,7 +143,7 @@ export class SSHManager extends EventEmitter {
       await this.disconnect(connectionId);
     }
 
-    const { hostFingerprint, ...config } = options;
+    const { hostFingerprint, enableSecret, autoConfirm, ...config } = options;
 
     return new Promise((resolve, reject) => {
       const client = new Client();
@@ -91,6 +157,8 @@ export class SSHManager extends EventEmitter {
         consumers: [],
         prompt: null,
         hostFingerprint,
+        autoConfirm: autoConfirm ?? false,
+        connectedAt: new Date(),
       };
 
       let settled = false;
@@ -121,9 +189,10 @@ export class SSHManager extends EventEmitter {
           // Single persistent data pump. All command operations register a
           // consumer rather than adding their own data listener; this avoids
           // listener leaks and the `removeAllListeners('data')` race.
+          // We fold control chars (\b backspace runs, ANSI escapes, bare CR)
+          // here so every consumer sees a clean buffer.
           stream.on('data', (data: Buffer) => {
-            const chunk = data.toString().replace(ANSI_RE, '');
-            connection.buffer += chunk;
+            connection.buffer = foldControlChars(connection.buffer + data.toString());
             connection.lastActivity = new Date();
             this.drainConsumers(connection);
           });
@@ -138,11 +207,16 @@ export class SSHManager extends EventEmitter {
             this.defaultConnectionId = connectionId;
           }
 
-          // Wait for initial prompt, capture it, then disable pagination
-          // and fetch device info.
+          // Wait for initial prompt, capture it, optionally enable, then
+          // disable pagination and fetch device info.
           this.captureInitialPrompt(connection, 5000)
             .then(async () => {
               try {
+                // If we're at user EXEC (`>`) and an enable secret was
+                // supplied, escalate to privileged EXEC.
+                if (enableSecret && connection.prompt && connection.prompt.endsWith('>')) {
+                  await this.enable(connectionId, enableSecret).catch(() => {});
+                }
                 // Disable pagination and line wrapping so long `show` output
                 // doesn't hang on "--More--" or get line-wrapped weirdly.
                 await this.executeCommand('terminal length 0', connectionId, 5000).catch(() => {});
@@ -189,6 +263,10 @@ export class SSHManager extends EventEmitter {
       const legacyConfig: ConnectConfig = {
         ...config,
         hostVerifier: hostVerifier as any,
+        // Keep the SSH session alive across IOS exec-timeout windows.
+        // 30s interval with 3 missed -> drop after ~90s of silence.
+        keepaliveInterval: config.keepaliveInterval ?? 30_000,
+        keepaliveCountMax: config.keepaliveCountMax ?? 3,
         algorithms: {
           kex: [
             'curve25519-sha256',
@@ -285,12 +363,28 @@ export class SSHManager extends EventEmitter {
       : /(?:^|\n)[^\s\n]*[#>]\s*$/;
 
     return new Promise((resolve, reject) => {
+      let confirmHit: string | null = null;
       const result = this.waitForData(
         connection,
         (buf) => {
           // Auto-answer "--More--" pager just in case terminal length 0 didn't stick.
           if (MORE_RE.test(buf)) {
             try { stream.write(' '); } catch { /* ignore */ }
+          }
+          // IOS confirmation prompts (`[confirm]`, `[yes/no]:`, etc.) don't
+          // end in `#`/`>`. If autoConfirm is on, answer with a newline (for
+          // `[confirm]`) or "yes\n" (for yes/no). Otherwise, surface to caller.
+          const last = buf.split('\n').pop() || '';
+          if (CONFIRM_RE.test(last)) {
+            if (connection.autoConfirm) {
+              try {
+                if (/yes\/no|y\/n/i.test(last)) stream.write('yes\n');
+                else stream.write('\n');
+              } catch { /* ignore */ }
+              return false; // keep waiting for the real prompt
+            }
+            confirmHit = last;
+            return true; // resolve early; we'll throw below
           }
           return promptMatcher.test(buf);
         },
@@ -301,9 +395,77 @@ export class SSHManager extends EventEmitter {
       stream.write(command + '\n');
       connection.lastActivity = new Date();
 
-      result.then((output) => resolve(this.cleanOutput(output, command, prompt)))
-            .catch(reject);
+      result.then((output) => {
+        if (confirmHit) {
+          reject(new ConfirmationRequiredError(
+            this.connectionIdFor(connection) ?? '?',
+            confirmHit,
+            this.cleanOutput(output, command, prompt)
+          ));
+          return;
+        }
+        resolve(this.cleanOutput(output, command, prompt));
+      }).catch(reject);
     });
+  }
+
+  // Reverse-lookup helper: given a connection object, find its id.
+  private connectionIdFor(conn: SSHConnection): string | null {
+    for (const [id, c] of this.connections) {
+      if (c === conn) return id;
+    }
+    return null;
+  }
+
+  /**
+   * Send `enable` and respond to the `Password:` challenge. After this,
+   * the prompt should transition from `host>` to `host#`. We re-capture
+   * the prompt so subsequent matchers use the new value.
+   */
+  private async enable(connectionId: string, secret: string): Promise<void> {
+    const connection = this.getConnection(connectionId);
+    const stream = connection.stream;
+    connection.buffer = '';
+
+    // Send `enable` then wait for either a Password: prompt or a privileged
+    // (`#`) prompt directly (some devices don't require a secret).
+    stream.write('enable\n');
+    await this.waitForData(
+      connection,
+      (buf) => /Password:\s*$/i.test(buf) || /(?:^|\n)[^\s\n]+#\s*$/.test(buf),
+      5000,
+      'Timeout waiting for enable response'
+    ).then(async (out) => {
+      if (/Password:\s*$/i.test(out)) {
+        connection.buffer = '';
+        stream.write(secret + '\n');
+        await this.waitForData(
+          connection,
+          (buf) => /(?:^|\n)[^\s\n]+[#>]\s*$/.test(buf),
+          5000,
+          'Timeout after sending enable secret'
+        );
+      }
+    });
+    await this.recapturePrompt(connection, 5000).catch(() => {});
+  }
+
+  /**
+   * Re-observe the device prompt and update `connection.prompt`. Used after
+   * operations that may change the prompt (`hostname`, `enable`, `disable`).
+   */
+  private async recapturePrompt(connection: SSHConnection, timeout: number): Promise<void> {
+    const promptCapture = /(?:^|\n)([^\s\n]{1,64}[#>])\s*$/;
+    connection.buffer = '';
+    connection.stream.write('\n');
+    const out = await this.waitForData(
+      connection,
+      (buf) => promptCapture.test(buf),
+      timeout,
+      'Timeout re-capturing prompt'
+    );
+    const m = out.match(promptCapture);
+    if (m) connection.prompt = m[1];
   }
 
   async configureDevice(
@@ -326,6 +488,11 @@ export class SSHManager extends EventEmitter {
       return out;
     };
 
+    // Commands that change the prompt and require us to re-observe it
+    // afterwards. `hostname` is the obvious one; `enable`/`disable` shift
+    // between user/privileged EXEC.
+    const promptChangingRe = /^\s*(?:hostname|no\s+hostname|enable|disable)\b/i;
+
     await run('configure terminal');
 
     for (const command of commands) {
@@ -336,8 +503,41 @@ export class SSHManager extends EventEmitter {
     // unlike `exit` which only pops one level.
     await run('end');
 
+    // If any of the commands altered the prompt (most commonly `hostname`),
+    // re-capture so the next `executeCommand` matches against the new prompt.
+    if (commands.some((c) => promptChangingRe.test(c))) {
+      await this.recapturePrompt(connection, 5000).catch(() => {});
+    }
+
     if (save) {
-      await run('write memory');
+      // `write memory` returns the next prompt before the device finishes
+      // writing config. We must wait for [OK] / [FAIL] explicitly to avoid
+      // leaking the trailing async output into the next command's response.
+      const stream = connection.stream;
+      connection.buffer = '';
+      const promptMatcher = connection.prompt
+        ? new RegExp(`(?:^|\\n)${escapeRegex(connection.prompt)}\\s*$`)
+        : /(?:^|\n)[^\s\n]*[#>]\s*$/;
+      stream.write('write memory\n');
+      // Stage 1: wait for [OK] / [FAIL].
+      const stage1 = await this.waitForData(
+        connection,
+        (buf) => SAVE_DONE_RE.test(buf),
+        15000,
+        'Timeout waiting for save completion ([OK]/[FAIL])'
+      );
+      output += this.cleanOutput(stage1, 'write memory', connection.prompt) + '\n';
+      if (/\[FAIL\]/i.test(stage1)) {
+        errors.push(`'write memory' returned [FAIL]:\n${stage1.trim()}`);
+      }
+      // Stage 2: drain the trailing prompt so it isn't leaked to the next call.
+      // The buffer was cleared by waitForData; we just wait for the prompt.
+      await this.waitForData(
+        connection,
+        (buf) => promptMatcher.test(buf),
+        5000,
+        'Timeout waiting for prompt after save'
+      ).catch(() => { /* best-effort drain */ });
     }
 
     // Track but still return accumulated output; surface errors via thrown exception
@@ -407,7 +607,19 @@ export class SSHManager extends EventEmitter {
       username: conn.config.username || 'unknown',
       connected: conn.connected,
       lastActivity: conn.lastActivity.toISOString(),
+      connectedAt: conn.connectedAt.toISOString(),
+      isDefault: this.defaultConnectionId === id,
     }));
+  }
+
+  /**
+   * Disconnect every active connection. Called from process signal handlers
+   * to ensure IOS sees a clean SSH `exit` rather than leaving stale VTYs
+   * allocated until exec-timeout fires.
+   */
+  async disconnectAll(): Promise<void> {
+    const ids = Array.from(this.connections.keys());
+    await Promise.allSettled(ids.map((id) => this.disconnect(id)));
   }
 
   private getConnection(connectionId?: string): SSHConnection {
@@ -421,8 +633,15 @@ export class SSHManager extends EventEmitter {
       throw new Error(`Connection ${id} not found`);
     }
 
-    if (!connection.connected) {
-      throw new Error(`Connection ${id} is not connected`);
+    // Detect a dropped underlying socket. `client._sock` is undocumented but
+    // stable on ssh2; we also rely on our own `connected` flag flipped by
+    // 'end'/'close' handlers.
+    const sock: any = (connection.client as any)._sock;
+    const sockDead = !sock || sock.destroyed || sock.readable === false;
+    if (!connection.connected || sockDead) {
+      // Mark and clean so future calls don't keep hitting this branch.
+      this.handleDisconnectCleanup(id);
+      throw new ConnectionLostError(id, connection.config.host);
     }
 
     return connection;
