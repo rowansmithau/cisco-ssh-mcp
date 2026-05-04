@@ -301,11 +301,20 @@ class CiscoSSHMCPServer {
       args.timeout
     );
 
+    // Surface IOS errors (`% Invalid input`, `% Incomplete command`, etc.)
+    // as a structured marker so callers can distinguish a failed command
+    // from a successful one with an unrelated `%` in its output.
+    const iosError = /^\s*%\s/m.test(result);
+    const header = iosError
+      ? `Command: ${args.command} [IOS error]`
+      : `Command: ${args.command}`;
+
     return {
+      isError: iosError || undefined,
       content: [
         {
           type: 'text',
-          text: `Command: ${args.command}\n\nOutput:\n${result}`,
+          text: `${header}\n\nOutput:\n${result}`,
         },
       ],
     };

@@ -13,8 +13,9 @@ interface SSHConnection {
   // Queue of pending data-consumers. Each returns true once it has consumed
   // enough data to resolve; false means "keep feeding me".
   consumers: Array<(chunk: string) => boolean>;
-  // The captured device prompt (e.g. "Switch#", "RTR-01>"). Used for
-  // reliable end-of-command detection instead of loose regex matching.
+  // Captured device hostname stem (e.g. "Switch", "RTR-01"). Stored without
+  // the trailing #/> or any (config…) submode suffix so the matcher can
+  // recognise both base-mode and config-submode prompts on the same device.
   prompt: string | null;
   // Expected host key SHA256 fingerprint ("SHA256:base64..." or hex). If set,
   // the connection is rejected when the server key doesn't match.
@@ -92,6 +93,41 @@ const SAVE_DONE_RE = /\[OK\]|\[FAIL\]/i;
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
+
+// Derive the hostname stem from a captured prompt. e.g. "sw-2960#" -> "sw-2960",
+// "sw-2960(config-if)#" -> "sw-2960", "Switch>" -> "Switch".
+function hostnameFromPrompt(prompt: string): string {
+  return prompt.replace(/\([^)]*\)?[#>]?\s*$/, '').replace(/[#>]\s*$/, '');
+}
+
+/**
+ * Build a regex that matches the device prompt at the end of the buffer's
+ * *last line*. Accepts the base prompt plus any IOS configuration submode
+ * suffix: `host#`, `host>`, `host(config)#`, `host(config-if)#`,
+ * `host(config-line)#`, `host(config-vlan)#`, `host(config-router)#`, etc.
+ *
+ * The matcher is anchored to a newline boundary on one side and end-of-string
+ * on the other so it only fires when the device is genuinely idle at a prompt,
+ * not when output happens to contain a `#` mid-stream.
+ *
+ * `hostname` is null when we haven't captured the prompt yet (initial login);
+ * in that case we use a generic shape that still requires the submode-or-bare
+ * structure.
+ */
+function buildPromptMatcher(hostname: string | null): RegExp {
+  if (hostname) {
+    const h = escapeRegex(hostname);
+    // host(config…)# | host# | host>
+    return new RegExp(`(?:^|\\n)${h}(?:\\([\\w\\-]+\\))?[#>]\\s*$`);
+  }
+  // Fallback during initial login: any non-whitespace stem optionally
+  // followed by (config…) and ending in # or >.
+  return /(?:^|\n)[\w\-.]{1,64}(?:\([\w\-]+\))?[#>]\s*$/;
+}
+
+// IOS error markers (`% Invalid input detected`, `% Incomplete command`,
+// `% Ambiguous command`, etc.). Anchored to start-of-line.
+const IOS_ERROR_RE = /^\s*%\s/m;
 
 // Fold ASCII control characters that IOS's command-line editor emits when
 // it redraws long lines: destructive backspace (\b / \x08) and bare CRs.
@@ -214,7 +250,13 @@ export class SSHManager extends EventEmitter {
               try {
                 // If we're at user EXEC (`>`) and an enable secret was
                 // supplied, escalate to privileged EXEC.
-                if (enableSecret && connection.prompt && connection.prompt.endsWith('>')) {
+                // After login we may be in user EXEC. captureInitialPrompt
+                // has already stored the hostname stem; we infer mode from
+                // the buffer the next time we observe it, but a simpler
+                // heuristic suffices: peek at the last buffer the capture
+                // saw via a tiny no-op command. We just call enable() and
+                // let it short-circuit if already privileged.
+                if (enableSecret) {
                   await this.enable(connectionId, enableSecret).catch(() => {});
                 }
                 // Disable pagination and line wrapping so long `show` output
@@ -355,12 +397,8 @@ export class SSHManager extends EventEmitter {
     // confuse the previous command's trailing prompt with the new one's.
     connection.buffer = '';
 
-    const prompt = connection.prompt;
-    // End-of-output is reached when we see the captured prompt on a line
-    // by itself. Fall back to a generic prompt regex if we never captured one.
-    const promptMatcher = prompt
-      ? new RegExp(`(?:^|\\n)${escapeRegex(prompt)}\\s*$`)
-      : /(?:^|\n)[^\s\n]*[#>]\s*$/;
+    const promptHost = connection.prompt;
+    const promptMatcher = buildPromptMatcher(promptHost);
 
     return new Promise((resolve, reject) => {
       let confirmHit: string | null = null;
@@ -400,11 +438,11 @@ export class SSHManager extends EventEmitter {
           reject(new ConfirmationRequiredError(
             this.connectionIdFor(connection) ?? '?',
             confirmHit,
-            this.cleanOutput(output, command, prompt)
+            this.cleanOutput(output, command, promptHost)
           ));
           return;
         }
-        resolve(this.cleanOutput(output, command, prompt));
+        resolve(this.cleanOutput(output, command, promptHost));
       }).catch(reject);
     });
   }
@@ -427,26 +465,26 @@ export class SSHManager extends EventEmitter {
     const stream = connection.stream;
     connection.buffer = '';
 
-    // Send `enable` then wait for either a Password: prompt or a privileged
-    // (`#`) prompt directly (some devices don't require a secret).
+    // Build a matcher that handles both the privileged-EXEC prompt and a
+    // Password: challenge.
+    const privPrompt = buildPromptMatcher(connection.prompt);
     stream.write('enable\n');
-    await this.waitForData(
+    const out = await this.waitForData(
       connection,
-      (buf) => /Password:\s*$/i.test(buf) || /(?:^|\n)[^\s\n]+#\s*$/.test(buf),
+      (buf) => /Password:\s*$/i.test(buf) || privPrompt.test(buf),
       5000,
       'Timeout waiting for enable response'
-    ).then(async (out) => {
-      if (/Password:\s*$/i.test(out)) {
-        connection.buffer = '';
-        stream.write(secret + '\n');
-        await this.waitForData(
-          connection,
-          (buf) => /(?:^|\n)[^\s\n]+[#>]\s*$/.test(buf),
-          5000,
-          'Timeout after sending enable secret'
-        );
-      }
-    });
+    );
+    if (/Password:\s*$/i.test(out)) {
+      connection.buffer = '';
+      stream.write(secret + '\n');
+      await this.waitForData(
+        connection,
+        (buf) => privPrompt.test(buf),
+        5000,
+        'Timeout after sending enable secret'
+      );
+    }
     await this.recapturePrompt(connection, 5000).catch(() => {});
   }
 
@@ -455,7 +493,7 @@ export class SSHManager extends EventEmitter {
    * operations that may change the prompt (`hostname`, `enable`, `disable`).
    */
   private async recapturePrompt(connection: SSHConnection, timeout: number): Promise<void> {
-    const promptCapture = /(?:^|\n)([^\s\n]{1,64}[#>])\s*$/;
+    const promptCapture = /(?:^|\n)([\w\-.]{1,64})(?:\([\w\-]+\))?[#>]\s*$/;
     connection.buffer = '';
     connection.stream.write('\n');
     const out = await this.waitForData(
@@ -515,9 +553,7 @@ export class SSHManager extends EventEmitter {
       // leaking the trailing async output into the next command's response.
       const stream = connection.stream;
       connection.buffer = '';
-      const promptMatcher = connection.prompt
-        ? new RegExp(`(?:^|\\n)${escapeRegex(connection.prompt)}\\s*$`)
-        : /(?:^|\n)[^\s\n]*[#>]\s*$/;
+      const promptMatcher = buildPromptMatcher(connection.prompt);
       stream.write('write memory\n');
       // Stage 1: wait for [OK] / [FAIL].
       const stage1 = await this.waitForData(
@@ -582,10 +618,7 @@ export class SSHManager extends EventEmitter {
     }
 
     connection.buffer = '';
-    const prompt = connection.prompt;
-    const promptMatcher = prompt
-      ? new RegExp(`(?:^|\\n)${escapeRegex(prompt)}\\s*$`)
-      : /(?:^|\n)[^\s\n]*[#>]\s*$/;
+    const promptMatcher = buildPromptMatcher(connection.prompt);
 
     const result = this.waitForData(
       connection,
@@ -712,9 +745,9 @@ export class SSHManager extends EventEmitter {
   // the false-positive prompt detection that happens when `show` output
   // contains a line ending in `#` or `>`.
   private async captureInitialPrompt(connection: SSHConnection, timeout: number): Promise<void> {
-    // Match the trailing prompt token: a non-whitespace run ending in # or >
-    // that sits at the end of the buffer with no more output following.
-    const promptCapture = /(?:^|\n)([^\s\n]{1,64}[#>])\s*$/;
+    // Match the trailing prompt token, allowing an optional (config…) submode
+    // suffix so we don't get confused if the device lands somewhere unusual.
+    const promptCapture = /(?:^|\n)([\w\-.]{1,64})(?:\([\w\-]+\))?[#>]\s*$/;
     await this.waitForData(
       connection,
       (buf) => promptCapture.test(buf),
@@ -733,6 +766,8 @@ export class SSHManager extends EventEmitter {
     );
     const m = out.match(promptCapture);
     if (m) {
+      // Store the hostname stem (sans `#`/`>` and any submode parens) so the
+      // matcher can recognise both base and config-submode prompts.
       connection.prompt = m[1];
     }
   }
@@ -742,10 +777,9 @@ export class SSHManager extends EventEmitter {
       const version = await this.executeCommand('show version', connectionId, 5000);
       const lines = version.split('\n');
       const versionLine = lines.find(line => line.includes('Version')) || 'Version info not found';
-      // Prefer the captured prompt (strips the trailing # or >) over parsing
-      // `show running-config | include hostname`, which requires enable mode.
+      // The captured prompt is the hostname stem (no trailing # or >).
       const conn = this.connections.get(connectionId);
-      const hostname = conn?.prompt ? conn.prompt.replace(/[#>]$/, '') : 'Unknown';
+      const hostname = conn?.prompt ?? 'Unknown';
       return `Hostname: ${hostname}, ${versionLine.trim()}`;
     } catch {
       return 'Device info unavailable';
@@ -754,29 +788,46 @@ export class SSHManager extends EventEmitter {
 
   // Strip the echoed command (first occurrence) and the trailing prompt
   // line, without dropping legitimate output lines that merely contain
-  // the command text or end with `#`/`>`.
-  private cleanOutput(output: string, command: string, prompt: string | null): string {
+  // the command text or end with `#`/`>`. Handles both base prompts
+  // (`host#`, `host>`) and config submodes (`host(config)#`, etc.).
+  private cleanOutput(output: string, command: string, hostname: string | null): string {
     let text = output.replace(ANSI_RE, '');
-    // Normalise line endings.
     text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const lines = text.split('\n');
 
-    // Drop the first line if it is (or contains only) the echoed command.
-    // Cisco usually echoes as "<prompt><command>" or just "<command>" after
-    // a prompt. We only strip leading echo, not every line containing it.
-    if (lines.length > 0) {
+    const cmd = command.trim();
+    // A line is a "prompt-with-echo" if it ends with the command and starts
+    // with something that looks like our device prompt. e.g.
+    //   "sw-2960(config)#hostname sw-2960"
+    //   "sw-2960#show clock"
+    const promptEchoRe = hostname
+      ? new RegExp(`^${escapeRegex(hostname)}(?:\\([\\w\\-]+\\))?[#>]\\s*${escapeRegex(cmd)}\\s*$`)
+      : new RegExp(`^[\\w\\-.]{1,64}(?:\\([\\w\\-]+\\))?[#>]\\s*${escapeRegex(cmd)}\\s*$`);
+
+    // Strip up to the first non-echo, non-blank line. We allow the echo to
+    // appear after some leading blank/whitespace lines because IOS sometimes
+    // emits a CR + space padding before re-echoing.
+    while (lines.length > 0) {
       const first = lines[0].trim();
-      if (first === command.trim() || first.endsWith(command.trim())) {
-        lines.shift();
+      if (first === '') { lines.shift(); continue; }
+      if (first === cmd) { lines.shift(); break; }
+      if (promptEchoRe.test(first)) { lines.shift(); break; }
+      // Tolerate a trailing-only-prompt-then-echo split across two lines.
+      if (hostname && new RegExp(`^${escapeRegex(hostname)}(?:\\([\\w\\-]+\\))?[#>]\\s*$`).test(first)
+          && lines[1]?.trim() === cmd) {
+        lines.shift(); lines.shift(); break;
       }
+      break;
     }
 
-    // Drop a trailing prompt-only line.
+    // Drop a trailing prompt-only line (base or submode).
+    const promptLineRe = hostname
+      ? new RegExp(`^${escapeRegex(hostname)}(?:\\([\\w\\-]+\\))?[#>]$`)
+      : /^[\w\-.]{1,64}(?:\([\w\-]+\))?[#>]$/;
     while (lines.length > 0) {
       const last = lines[lines.length - 1].trim();
       if (last === '') { lines.pop(); continue; }
-      if (prompt && last === prompt) { lines.pop(); continue; }
-      if (!prompt && /^[^\s]{1,64}[#>]$/.test(last)) { lines.pop(); continue; }
+      if (promptLineRe.test(last)) { lines.pop(); continue; }
       break;
     }
 
